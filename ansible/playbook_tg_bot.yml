@@ -1,0 +1,141 @@
+- name: Setup Master DB
+  hosts: db_master
+  become: yes
+  vars:
+    pg_ver: "17"
+  tasks:
+    - name: Install PostgreSQL
+      apt:
+        name: 
+          - postgresql-{{ pg_ver }}
+          - python3-psycopg2
+        state: present
+        update_cache: yes
+
+    - name: Configure postgresql.conf
+      lineinfile:
+        path: "/etc/postgresql/{{ pg_ver }}/main/postgresql.conf"
+        regexp: "^#?listen_addresses"
+        line: "listen_addresses = '*'"
+
+    - name: Configure WAL and Logging
+      blockinfile:
+        path: "/etc/postgresql/{{ pg_ver }}/main/postgresql.conf"
+        block: |
+          wal_level = replica
+          max_wal_senders = 10
+          archive_mode = on
+          archive_command = '/bin/true'
+          log_replication_commands = on
+
+    - name: Copy pg_hba.conf
+      copy:
+        src: pg_hba.conf
+        dest: "/etc/postgresql/{{ pg_ver }}/main/pg_hba.conf"
+        owner: postgres
+        group: postgres
+        mode: '0640'
+      notify: Restart Postgres
+
+    - name: Ensure Postgres is running
+      service: name=postgresql state=started
+
+    - name: Create DB Users and Database
+      become_user: postgres
+      shell: |
+        psql -c "CREATE USER repl_user WITH REPLICATION ENCRYPTED PASSWORD 'secret';" || true
+        psql -c "CREATE USER bot_user WITH PASSWORD 'secret';" || true
+        psql -c "CREATE DATABASE bot_db OWNER bot_user;" || true
+        psql -d bot_db -c "CREATE TABLE IF NOT EXISTS emails (id SERIAL PRIMARY KEY, email VARCHAR(255));" || true
+        psql -d bot_db -c "CREATE TABLE IF NOT EXISTS phones (id SERIAL PRIMARY KEY, phone VARCHAR(50));" || true
+
+  handlers:
+    - name: Restart Postgres
+      service: name=postgresql state=restarted
+
+- name: Setup Slave DB
+  hosts: db_slave
+  become: yes
+  vars:
+    master_ip: "192.168.202.136"
+    pg_ver: "17"
+  tasks:
+    - name: Install PostgreSQL
+      apt: name=postgresql-{{ pg_ver }} state=present update_cache=yes
+
+    - name: Stop Postgres to clear data
+      service: name=postgresql state=stopped
+
+    - name: Clear Data Directory
+      file:
+        path: "/var/lib/postgresql/{{ pg_ver }}/main"
+        state: absent
+
+    - name: Cloning Data from Master (pg_basebackup)
+      become_user: postgres
+      shell: |
+        PGPASSWORD=secret pg_basebackup -h {{ master_ip }} -D /var/lib/postgresql/{{ pg_ver }}/main -U repl_user -v -P -R -X stream
+
+    - name: Start Postgres Slave
+      service: name=postgresql state=started
+
+- name: Setup Bot Service
+  hosts: bot_host
+  become: yes
+  vars:
+    project_dir: "/opt/tg_bot"
+    repo_url: "https://github.com/CozyJames/devops_bot.git"
+  tasks:
+    - name: Install Python and Git
+      apt:
+        name: [python3, python3-pip, python3-venv, git, python3-full]
+        state: present
+        update_cache: yes
+
+    - name: Create Project Directory
+      file: path={{ project_dir }} state=directory mode='0755'
+
+    - name: Clone Repo from Docker branch
+      git:
+        repo: "{{ repo_url }}"
+        dest: "{{ project_dir }}"
+        version: docker
+        force: yes
+
+    - name: Install Requirements
+      pip:
+        requirements: "{{ project_dir }}/bot/requirements.txt"
+        break_system_packages: true
+
+    - name: Create .env file
+      copy:
+        dest: "{{ project_dir }}/bot/.env"
+        content: |
+          TOKEN=7795153926:AAEdC6QyBkDoT4SVHrJ9cE7dZ9hRZ9YMSBs
+          DB_HOST=192.168.202.136
+          DB_PORT=5432
+          DB_NAME=bot_db
+          DB_USER=bot_user
+          DB_PASSWORD=secret
+
+    - name: Create Systemd Service for Bot
+      copy:
+        dest: /etc/systemd/system/tgbot.service
+        content: |
+          [Unit]
+          Description=DevOps Telegram Bot
+          After=network.target
+
+          [Service]
+          User=root
+          WorkingDirectory={{ project_dir }}/bot
+          ExecStart=/usr/bin/python3 bot.py
+          Restart=always
+
+          [Install]
+          WantedBy=multi-user.target
+      notify: Restart Bot
+
+  handlers:
+    - name: Restart Bot
+      systemd: name=tgbot state=restarted enabled=yes daemon_reload=yes
