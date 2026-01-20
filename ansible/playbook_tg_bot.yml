@@ -111,7 +111,7 @@
     - name: Install Requirements
       pip:
         requirements: "{{ project_dir }}/bot/requirements.txt"
-        break_system_packages: true
+        extra_args: "--break-system-packages"
 
     - name: Create .env file
       copy:
