@@ -9,6 +9,7 @@
         name: 
           - postgresql-{{ pg_ver }}
           - python3-psycopg2
+          - acl
         state: present
         update_cache: yes
 
@@ -61,7 +62,12 @@
     pg_ver: "17"
   tasks:
     - name: Install PostgreSQL
-      apt: name=postgresql-{{ pg_ver }} state=present update_cache=yes
+      apt: 
+        name:
+        - postgresql-{{ pg_ver }}
+        - acl
+        state: present
+        update_cache: yes
 
     - name: Stop Postgres to clear data
       service: name=postgresql state=stopped
